@@ -1,6 +1,6 @@
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -39,6 +39,31 @@ pub(crate) static REMOTE_EXIT: AtomicI32 = AtomicI32::new(0);
 /// by default so a key cannot land in terminal scrollback, CI logs or an agent
 /// transcript just because rexec ran.
 pub(crate) static REVEAL_SECRETS: AtomicBool = AtomicBool::new(false);
+
+/// Max attempts for initial SSH connect when a transient post-TCP handshake
+/// failure occurs (e.g. Windows Modern Standby banner timeout). Configurable
+/// via `--connect-retries` or `REXEC_CONNECT_RETRIES`.
+static CONNECT_RETRIES: AtomicUsize = AtomicUsize::new(5);
+
+pub(crate) fn connect_retries() -> usize {
+    CONNECT_RETRIES.load(Ordering::Relaxed)
+}
+
+fn parse_connect_retries(flag: Option<usize>, env_val: Option<&str>) -> Result<usize> {
+    let val = match flag {
+        Some(n) => n,
+        None => match env_val.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => raw.parse::<usize>().map_err(|_| {
+                anyhow!("REXEC_CONNECT_RETRIES must be a positive integer, got {raw:?}")
+            })?,
+            None => 5,
+        },
+    };
+    if val == 0 {
+        return Err(anyhow!("--connect-retries must be >= 1 (got 0)"));
+    }
+    Ok(val)
+}
 
 /// SOCKS5 proxy for this invocation (`--socks5 HOST:PORT` or `REXEC_SOCKS5`).
 ///
@@ -212,6 +237,12 @@ struct Cli {
     #[arg(long = "socks5", value_name = "HOST:PORT", global = true)]
     socks5: Option<String>,
 
+    /// Max attempts when the initial SSH handshake stalls/drops after TCP
+    /// connect (e.g. Windows Modern Standby banner timeouts). Default: 5
+    /// (set 1 to disable; also `REXEC_CONNECT_RETRIES`)
+    #[arg(long = "connect-retries", value_name = "N", global = true)]
+    connect_retries: Option<usize>,
+
     #[command(subcommand)]
     action: Action,
 }
@@ -240,6 +271,20 @@ enum Action {
         #[arg(long = "delete", requires = "sync")]
         delete: bool,
 
+        /// Run directly over SSH without deploying the remote worker (zero
+        /// remote disk writes; default on Windows remotes via pwsh -EncodedCommand)
+        #[arg(long = "direct", conflicts_with = "worker")]
+        direct: bool,
+
+        /// Force remote worker mode (including on Windows remotes, where
+        /// zero-deploy direct mode is the default)
+        #[arg(long = "worker", conflicts_with = "direct")]
+        worker: bool,
+
+        /// Shell override for direct mode (e.g. pwsh, powershell, cmd, sh, bash)
+        #[arg(long = "shell", value_name = "SHELL")]
+        shell: Option<String>,
+
         /// Command to execute on the remote host
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -267,6 +312,15 @@ enum Action {
         /// only; requires downloading ~30 MiB on first use)
         #[arg(long = "python", conflicts_with = "interpreter")]
         python: bool,
+
+        /// Run directly without writing files to the remote (stdin on POSIX;
+        /// pwsh -EncodedCommand on Windows, which is default on Windows remotes)
+        #[arg(long = "direct")]
+        direct: bool,
+
+        /// Shell override for Windows direct script execution (pwsh or powershell)
+        #[arg(long = "shell", value_name = "SHELL")]
+        shell: Option<String>,
 
         /// Local script file to sync and run
         script: PathBuf,
@@ -311,6 +365,14 @@ enum Action {
     /// Show what a run WOULD do — resolution, deploy decision, launch command —
     /// without executing the command or deploying anything
     Plan {
+        /// Plan for zero-deploy direct mode
+        #[arg(long = "direct", conflicts_with = "worker")]
+        direct: bool,
+
+        /// Plan for remote worker mode (including on Windows remotes)
+        #[arg(long = "worker", conflicts_with = "direct")]
+        worker: bool,
+
         /// Command the plan is for (shown, never executed)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -4459,6 +4521,52 @@ Host js4\n  HostName 192.168.4.70\n  Port 42200\n  User zengqixin\n";
         assert!(!cap.stderr.truncated());
         assert!(cap.stderr.captured().is_empty());
     }
+
+    #[test]
+    fn test_encode_utf16le_base64_matches_powershell() {
+        // Matches Python: base64.b64encode("hostname".encode("utf-16-le"))
+        assert_eq!(encode_utf16le_base64("hostname"), "aABvAHMAdABuAGEAbQBlAA==");
+        // Matches Python: base64.b64encode("你好".encode("utf-16-le"))
+        assert_eq!(encode_utf16le_base64("你好"), "YE99WQ==");
+        assert_eq!(encode_utf16le_base64(""), "");
+    }
+
+    #[test]
+    fn test_ps_single_quote() {
+        assert_eq!(ps_single_quote("plain"), "'plain'");
+        assert_eq!(ps_single_quote("it's $HOME"), "'it''s $HOME'");
+    }
+
+    #[test]
+    fn test_build_pwsh_script_run_and_script_modes() {
+        let env = vec![("FOO".to_string(), "a'b".to_string())];
+        let run_src = build_pwsh_script("hostname", &env, &[], false);
+        assert!(run_src.contains("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"));
+        assert!(run_src.contains("$env:FOO = 'a''b'"));
+        assert!(run_src.ends_with("hostname\n"));
+
+        let args = vec!["--flag".to_string(), "hello world".to_string()];
+        let script_src = build_pwsh_script("Write-Output $args[0]", &[], &args, true);
+        assert!(script_src.contains("& {\nWrite-Output $args[0]\n} '--flag' 'hello world'"));
+    }
+
+    #[test]
+    fn test_direct_mode_for_platform() {
+        assert!(!direct_mode_for_platform(false, false, false));
+        assert!(direct_mode_for_platform(false, true, false));
+        assert!(direct_mode_for_platform(true, false, false));
+        assert!(direct_mode_for_platform(true, true, false));
+        assert!(!direct_mode_for_platform(true, false, true));
+    }
+
+    #[test]
+    fn test_parse_connect_retries() {
+        assert_eq!(parse_connect_retries(None, None).unwrap(), 5);
+        assert_eq!(parse_connect_retries(Some(8), Some("2")).unwrap(), 8);
+        assert_eq!(parse_connect_retries(None, Some("12")).unwrap(), 12);
+        assert!(parse_connect_retries(Some(0), None).is_err());
+        assert!(parse_connect_retries(None, Some("abc")).is_err());
+    }
 }
 
 /// Reject an action that needs a host but was invoked without one, with the
@@ -4637,16 +4745,305 @@ fn record_history(
 /// Core run logic: deploy worker, stream output, reconnect on disconnect.
 ///
 /// Every decision lands in `trace` (printed on failure in any mode, on success
+/// Standard RFC 4648 base64 encoder (zero extra dependencies).
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Encode a PowerShell script as UTF-16LE base64 for `-EncodedCommand`.
+fn encode_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&bytes)
+}
+
+/// Single-quote a string literal for PowerShell (`'` doubled to `''`).
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Build a UTF-8-safe PowerShell script body for `-EncodedCommand`.
+fn build_pwsh_script(
+    body: &str,
+    env: &[(String, String)],
+    args: &[String],
+    wrap_script_block: bool,
+) -> String {
+    let mut src = String::new();
+    src.push_str("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n");
+    src.push_str("$OutputEncoding = [System.Text.Encoding]::UTF8\n");
+    for (k, v) in env {
+        src.push_str(&format!("$env:{k} = {}\n", ps_single_quote(v)));
+    }
+    if wrap_script_block {
+        src.push_str("& {\n");
+        src.push_str(body);
+        if !body.ends_with('\n') {
+            src.push('\n');
+        }
+        src.push('}');
+        for a in args {
+            src.push(' ');
+            src.push_str(&ps_single_quote(a));
+        }
+        src.push('\n');
+    } else {
+        src.push_str(body);
+        if !body.ends_with('\n') {
+            src.push('\n');
+        }
+    }
+    src
+}
+
+/// Build POSIX `sh` stdin payload: `export KEY='VAL'\n<body\n>` so neither the
+/// command nor secret env values appear in remote process argv (`ps`).
+fn build_posix_direct_stdin(body: &str, env: &[(String, String)]) -> Result<Vec<u8>> {
+    let mut out = String::new();
+    for (k, v) in env {
+        out.push_str(&format!("export {k}={}\n", shell_quote(v)?));
+    }
+    out.push_str(body);
+    if !body.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out.into_bytes())
+}
+
+/// Decide whether this run uses zero-deploy direct SSH execution.
+///
+/// Windows remotes default to zero-deploy direct mode (`pwsh -EncodedCommand`)
+/// so `rexec` never silently uploads `rexec.exe` or breaks under PowerShell
+/// quoting; pass `--worker` to opt into worker deployment on Windows.
+fn direct_mode_for_platform(is_windows: bool, direct_flag: bool, worker_flag: bool) -> bool {
+    direct_flag || (is_windows && !worker_flag)
+}
+
+/// Stream a direct SSH exec channel (no remote worker, zero disk writes).
+async fn exec_direct_channel(
+    session: &russh::client::Handle<ssh::ClientHandler>,
+    exec_cmd: &str,
+    stdin_payload: Option<&[u8]>,
+    trace: &mut diagnostics::Trace,
+    summary: &mut diagnostics::RunSummary,
+    capture: &mut Option<RunCapture>,
+) -> Result<()> {
+    let mut channel = session.channel_open_session().await?;
+    channel.exec(true, exec_cmd).await?;
+    if let Some(payload) = stdin_payload {
+        if !payload.is_empty() {
+            channel.data(payload).await?;
+        }
+        channel.eof().await?;
+    }
+
+    let (sig_tx, mut sig_rx) = tokio::sync::mpsc::channel::<()>(1);
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut sigint) = signal(SignalKind::interrupt()) else {
+                return;
+            };
+            let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
+                return;
+            };
+            tokio::select! {
+                _ = sigint.recv() => {}
+                _ = sigterm.recv() => {}
+            }
+        }
+        #[cfg(windows)]
+        {
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+        }
+        let _ = sig_tx.send(()).await;
+    });
+
+    let mut exit_code: Option<i32> = None;
+    let mut signal_available = true;
+
+    loop {
+        tokio::select! {
+            sig = async {
+                if signal_available { sig_rx.recv().await }
+                else { std::future::pending::<Option<()>>().await }
+            } => {
+                if sig.is_none() {
+                    signal_available = false;
+                    continue;
+                }
+                status!("⚠ Interrupted by signal (direct SSH session closed).");
+                let _ = channel.close().await;
+                return Ok(());
+            }
+            msg = channel.wait() => {
+                match msg {
+                    Some(ChannelMsg::Data { ref data }) => {
+                        use std::io::Write;
+                        summary.stdout_bytes += data.len() as u64;
+                        if let Some(cap) = capture.as_mut() {
+                            cap.stdout.push(data);
+                        }
+                        let stdout = std::io::stdout();
+                        let mut lock = stdout.lock();
+                        lock.write_all(data)?;
+                        lock.flush()?;
+                    }
+                    Some(ChannelMsg::ExtendedData { ref data, ext }) if ext == 1 => {
+                        use std::io::Write;
+                        summary.stderr_bytes += data.len() as u64;
+                        if let Some(cap) = capture.as_mut() {
+                            cap.stderr.push(data);
+                        }
+                        note_stderr_write(data);
+                        let stderr = std::io::stderr();
+                        let mut lock = stderr.lock();
+                        if diagnostics::stderr_is_tty() {
+                            lock.write_all(
+                                diagnostics::red(&String::from_utf8_lossy(data)).as_bytes(),
+                            )?;
+                        } else {
+                            lock.write_all(data)?;
+                        }
+                        lock.flush()?;
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_code = Some(exit_status as i32);
+                    }
+                    Some(ChannelMsg::Close) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    use std::io::Write;
+    std::io::stdout().flush()?;
+    let code = exit_code.unwrap_or(0);
+    summary.exit_code = Some(code);
+    trace.add(format!("exit: remote code {code} (direct)"));
+    if code == 0 {
+        progress!("✓ Remote command exited");
+    } else {
+        ensure_stderr_line_start();
+        eprintln!("⚠ remote exit {} (direct mode)", code);
+        REMOTE_EXIT.store(code, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+async fn resolve_windows_shell(
+    session: &russh::client::Handle<ssh::ClientHandler>,
+    explicit_shell: Option<&str>,
+    trace: &mut diagnostics::Trace,
+) -> Result<String> {
+    if let Some(s) = explicit_shell {
+        let lower = s.trim().to_ascii_lowercase();
+        return match lower.as_str() {
+            "pwsh" | "powershell" | "cmd" => Ok(lower),
+            _ => Err(anyhow!(
+                "unsupported Windows --shell {s:?} (expected pwsh, powershell, or cmd)"
+            )),
+        };
+    }
+    let has_pwsh = ssh::probe_windows_pwsh(session).await;
+    let chosen = if has_pwsh { "pwsh" } else { "powershell" };
+    trace.add_detail(format!("direct: selected Windows shell `{chosen}`"));
+    Ok(chosen.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_direct_windows(
+    session: &russh::client::Handle<ssh::ClientHandler>,
+    body: &str,
+    env: &[(String, String)],
+    args: &[String],
+    wrap_script_block: bool,
+    shell_override: Option<&str>,
+    trace: &mut diagnostics::Trace,
+    summary: &mut diagnostics::RunSummary,
+    capture: &mut Option<RunCapture>,
+) -> Result<()> {
+    let shell = resolve_windows_shell(session, shell_override, trace).await?;
+    if shell == "cmd" {
+        if wrap_script_block {
+            return Err(anyhow!(
+                "`--shell cmd` is not supported for `script` on Windows — use pwsh or powershell"
+            ));
+        }
+        trace.add("mode: direct (windows cmd /c, zero-deploy)".to_string());
+        let exec_cmd = format!("cmd /c {body}");
+        return exec_direct_channel(session, &exec_cmd, None, trace, summary, capture).await;
+    }
+
+    let script = build_pwsh_script(body, env, args, wrap_script_block);
+    let encoded = encode_utf16le_base64(&script);
+    let exec_cmd = format!("{shell} -NoProfile -NonInteractive -EncodedCommand {encoded}");
+    trace.add(format!(
+        "mode: direct (windows {shell} -EncodedCommand, zero-deploy)"
+    ));
+    trace.add_detail(format!(
+        "direct: launching `{shell} -NoProfile -NonInteractive -EncodedCommand <{} B b64>`",
+        encoded.len()
+    ));
+    exec_direct_channel(session, &exec_cmd, None, trace, summary, capture).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_direct_posix(
+    session: &russh::client::Handle<ssh::ClientHandler>,
+    body: &str,
+    env: &[(String, String)],
+    shell_override: Option<&str>,
+    trace: &mut diagnostics::Trace,
+    summary: &mut diagnostics::RunSummary,
+    capture: &mut Option<RunCapture>,
+) -> Result<()> {
+    let shell = shell_override.unwrap_or("sh");
+    let payload = build_posix_direct_stdin(body, env)?;
+    trace.add(format!("mode: direct (posix {shell} stdin, zero-deploy)"));
+    trace.add_detail(format!("direct: launching `{shell}` (command + env over stdin)"));
+    exec_direct_channel(session, shell, Some(&payload), trace, summary, capture).await
+}
+
 /// only under `-v`) and every measured fact lands in `summary` (`--json`).
 ///
 /// `unused_assignments`: `session = new_session` on reconnect keeps the SSH
 /// handle alive (channel holds an implicit ref), but the compiler can't see it.
-#[allow(unused_assignments)]
+#[allow(unused_assignments, clippy::too_many_arguments)]
 async fn run_command(
     remote: &RemoteHost,
     host: &str,
     command: &str,
     env: &[(String, String)],
+    direct: bool,
+    worker: bool,
+    shell: Option<&str>,
     trace: &mut diagnostics::Trace,
     summary: &mut diagnostics::RunSummary,
     capture: &mut Option<RunCapture>,
@@ -4669,8 +5066,22 @@ async fn run_command(
     }
 
     let mut session = ssh::connect_traced(remote, trace).await?;
+    let remote_asset = ssh::detect_remote_asset(&session, trace).await?;
+    let is_windows = remote_asset.starts_with("windows-");
 
-    let remote_env = ssh::ensure_remote_binary_traced(&mut session, host, trace).await?;
+    if direct_mode_for_platform(is_windows, direct, worker) {
+        return if is_windows {
+            run_direct_windows(
+                &session, command, env, &[], false, shell, trace, summary, capture,
+            )
+            .await
+        } else {
+            run_direct_posix(&session, command, env, shell, trace, summary, capture).await
+        };
+    }
+
+    let remote_env =
+        ssh::ensure_remote_binary_for_asset(&mut session, host, remote_asset, trace).await?;
     // `|=`: `script` runs may already have deployed during their pre-flight
     // check, and this call then sees an up-to-date worker (false) — the run
     // still deployed, and the record/JSON must say so.
@@ -5052,6 +5463,8 @@ async fn run_script(
     interpreter: Option<&str>,
     python: bool,
     sync_to: Option<&str>,
+    direct: bool,
+    shell: Option<&str>,
     args: &[String],
     env_vars: &[(String, String)],
     trace: &mut diagnostics::Trace,
@@ -5084,19 +5497,89 @@ async fn run_script(
     // shell-quoted absolute path) when the bundled runtime was selected.
     let (remote_script, managed_runner) = {
         let mut session = ssh::connect_traced(remote, trace).await?;
-        // `script` requires rsync (do_sync below) and a POSIX remote path
-        // model — reject Windows remotes up front instead of wasting a full
-        // SFTP worker deploy and then failing in the rsync step.
-        // The deploy decision flows from `RemoteEnv.deployed` (`|=`: this
-        // call may deploy, and the later one in run_command then sees an
-        // up-to-date worker).
-        let env = ssh::ensure_remote_binary_traced(&mut session, host, trace).await?;
-        summary.deployed |= env.deployed;
-        if env.is_windows {
-            return Err(anyhow!(
-                "`script` requires a Linux/macOS remote (rsync + POSIX paths); this host is Windows"
-            ));
+        let remote_asset = ssh::detect_remote_asset(&session, trace).await?;
+        let is_windows = remote_asset.starts_with("windows-");
+
+        if is_windows {
+            if python {
+                return Err(anyhow!(
+                    "`--python` requires a Linux remote — this host is {remote_asset}, and the bundled \
+                     CPython runtime is Linux-only. The runtime was not downloaded or uploaded."
+                ));
+            }
+            let body = std::fs::read_to_string(script)
+                .with_context(|| format!("reading script {}", script.display()))?;
+            if let Some(cap) = capture.as_mut() {
+                cap.command = format!("script: {} {}", script.display(), args.join(" "))
+                    .trim()
+                    .to_string();
+                cap.env = env_vars.to_vec();
+            }
+            let win_shell = shell.or(interpreter);
+            return run_direct_windows(
+                &session, &body, env_vars, args, true, win_shell, trace, summary, capture,
+            )
+            .await;
         }
+
+        if direct {
+            let body = std::fs::read_to_string(script)
+                .with_context(|| format!("reading script {}", script.display()))?;
+            if let Some(cap) = capture.as_mut() {
+                cap.command = format!("script --direct: {} {}", script.display(), args.join(" "))
+                    .trim()
+                    .to_string();
+                cap.env = env_vars.to_vec();
+            }
+            let runner = interpreter
+                .or(shell)
+                .map(str::to_string)
+                .or(detected)
+                .unwrap_or_else(|| "sh".to_string());
+            let mut exec_parts = Vec::new();
+            let is_posix_shell = matches!(runner.as_str(), "sh" | "bash" | "zsh" | "dash");
+            let payload = if is_posix_shell {
+                exec_parts.push(runner.clone());
+                exec_parts.push("-s".to_string());
+                if !args.is_empty() {
+                    exec_parts.push("--".to_string());
+                    for a in args {
+                        exec_parts.push(shell_quote(a)?);
+                    }
+                }
+                build_posix_direct_stdin(&body, env_vars)?
+            } else {
+                if !env_vars.is_empty() {
+                    exec_parts.push("env".to_string());
+                    for (k, v) in env_vars {
+                        exec_parts.push(format!("{k}={}", shell_quote(v)?));
+                    }
+                }
+                exec_parts.push(runner.clone());
+                exec_parts.push("-".to_string());
+                for a in args {
+                    exec_parts.push(shell_quote(a)?);
+                }
+                body.into_bytes()
+            };
+            let exec_cmd = exec_parts.join(" ");
+            trace.add(format!(
+                "mode: direct script (posix `{runner}` stdin, zero-deploy)"
+            ));
+            return exec_direct_channel(
+                &session,
+                &exec_cmd,
+                Some(&payload),
+                trace,
+                summary,
+                capture,
+            )
+            .await;
+        }
+
+        let env = ssh::ensure_remote_binary_for_asset(&mut session, host, remote_asset, trace)
+            .await?;
+        summary.deployed |= env.deployed;
         let home = ssh::exec_remote(&mut session, "printf %s \"$HOME\"")
             .await?
             .trim()
@@ -5186,7 +5669,10 @@ async fn run_script(
         "script: synced {} → {remote_script}",
         script.display()
     ));
-    run_command(remote, host, &command, env_vars, trace, summary, capture).await?;
+    run_command(
+        remote, host, &command, env_vars, false, false, None, trace, summary, capture,
+    )
+    .await?;
     Ok(())
 }
 
@@ -5404,6 +5890,8 @@ async fn plan_command(
     remote: &RemoteHost,
     host: &str,
     command: &str,
+    direct: bool,
+    worker: bool,
     trace: &mut diagnostics::Trace,
     summary: &mut diagnostics::RunSummary,
 ) -> Result<()> {
@@ -5412,13 +5900,67 @@ async fn plan_command(
     let session = ssh::connect_traced(remote, trace).await?;
 
     let (platform, asset) = probe_remote_platform(&session).await;
+    let is_windows = asset.as_deref().is_some_and(|a| a.starts_with("windows-"));
+    let use_direct = direct_mode_for_platform(is_windows, direct, worker);
+
+    let platform_label = match &asset {
+        Some(a) => format!("{platform} (asset {a})"),
+        None => format!("{platform} (unrecognized)"),
+    };
+
+    if use_direct {
+        let (deploy, launch, note) = if is_windows {
+            let shell = if ssh::probe_windows_pwsh(&session).await {
+                "pwsh"
+            } else {
+                "powershell"
+            };
+            (
+                "nothing — zero-deploy direct mode is default on Windows (pass --worker to deploy rexec.exe)"
+                    .to_string(),
+                format!("{shell} -NoProfile -NonInteractive -EncodedCommand <utf16le-base64>"),
+                "Windows commands and `.ps1` scripts run over `-EncodedCommand` with UTF-8 output and zero disk writes.",
+            )
+        } else {
+            (
+                "nothing — zero-deploy direct mode (--direct)".to_string(),
+                "sh (command + env piped over stdin)".to_string(),
+                "Direct mode runs over SSH stdin without deploying a worker (no disconnect-resume).",
+            )
+        };
+
+        println!("plan: {host} ({})", resolved_label(remote));
+        if !remote.jump.is_empty() {
+            println!("  route:    {}", jump_chain_label(remote));
+        }
+        println!("  platform: {platform_label}");
+        println!("  mode:     direct (zero-deploy)");
+        println!("  deploy:   {deploy}");
+        println!("  launch:   {launch}");
+        println!(
+            "  command:  {}",
+            if command.is_empty() {
+                "(none given)"
+            } else {
+                command
+            }
+        );
+        println!("  detail:   {note}");
+        println!("  note: plan only — connected and probed; nothing was executed or deployed.");
+
+        trace.add_detail(format!("plan: route {}", jump_chain_label(remote)));
+        trace.add_detail(format!("plan: platform {platform_label}"));
+        trace.add_detail(format!("plan: mode direct, deploy={deploy}"));
+        trace.add_detail(format!("plan: launch `{launch}` (not executed)"));
+        return Ok(());
+    }
+
     let remote_version = probe_remote_worker_version(&session).await;
     let local_version = local_worker_version();
 
     // Reuse ssh.rs's launch-command shapes through the public `RemoteEnv`
     // fields — the display cannot drift from the real command, and building it
     // deploys nothing.
-    let is_windows = asset.as_deref().is_some_and(|a| a.starts_with("windows-"));
     let home = if is_windows {
         probe_windows_home(&session).await
     } else {
@@ -5448,11 +5990,6 @@ async fn plan_command(
              depends on the platform match (local asset {})",
             local_release_asset()
         ),
-    };
-
-    let platform_label = match &asset {
-        Some(a) => format!("{platform} (asset {a})"),
-        None => format!("{platform} (unrecognized)"),
     };
 
     // The plan body IS the command's purpose (like `list`'s table), so it goes
@@ -6745,6 +7282,16 @@ async fn main() -> Result<()> {
     QUIET.store(cli.quiet, Ordering::Relaxed);
     JSON_SUMMARY.store(cli.json, Ordering::Relaxed);
     REVEAL_SECRETS.store(cli.reveal_secrets, Ordering::Relaxed);
+    match parse_connect_retries(
+        cli.connect_retries,
+        std::env::var("REXEC_CONNECT_RETRIES").ok().as_deref(),
+    ) {
+        Ok(n) => CONNECT_RETRIES.store(n, Ordering::Relaxed),
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::exit(2);
+        }
+    }
     // `--socks5` wins over `REXEC_SOCKS5`; an unusable value fails here rather
     // than turning into a confusing connect error later.
     let socks5 = cli
@@ -6816,13 +7363,16 @@ async fn main() -> Result<()> {
                     delete,
                     env,
                     env_file,
+                    direct,
+                    worker,
+                    shell,
                     command,
                 },
                 port,
             ) => {
                 if command.is_empty() {
                     return Err(anyhow!(
-                        "no command provided. Usage: rexec <host> run [--sync LOCAL:REMOTE] [--env KEY=VALUE]... -- <command...>"
+                        "no command provided. Usage: rexec <host> run [--direct] [--sync LOCAL:REMOTE] [--env KEY=VALUE]... -- <command...>"
                     ));
                 }
                 let remote = resolve_host(&host, port, &mut trace)?;
@@ -6851,6 +7401,9 @@ async fn main() -> Result<()> {
                     &host,
                     &command,
                     &env_vars,
+                    direct,
+                    worker,
+                    shell.as_deref(),
                     &mut trace,
                     &mut summary,
                     &mut capture,
@@ -6864,6 +7417,8 @@ async fn main() -> Result<()> {
                     interpreter,
                     python,
                     sync_to,
+                    direct,
+                    shell,
                     env,
                     env_file,
                     args,
@@ -6885,6 +7440,8 @@ async fn main() -> Result<()> {
                     interpreter.as_deref(),
                     python,
                     sync_to.as_deref(),
+                    direct,
+                    shell.as_deref(),
                     &args,
                     &env_vars,
                     &mut trace,
@@ -6912,10 +7469,27 @@ async fn main() -> Result<()> {
                 python_report = Some(report);
                 result?;
             }
-            (Some(host), Action::Plan { command }, port) => {
+            (
+                Some(host),
+                Action::Plan {
+                    direct,
+                    worker,
+                    command,
+                },
+                port,
+            ) => {
                 let remote = resolve_host(&host, port, &mut trace)?;
                 let command = command.join(" ");
-                plan_command(&remote, &host, &command, &mut trace, &mut summary).await?;
+                plan_command(
+                    &remote,
+                    &host,
+                    &command,
+                    direct,
+                    worker,
+                    &mut trace,
+                    &mut summary,
+                )
+                .await?;
             }
 
             // ── Host listing (no host needed) ──

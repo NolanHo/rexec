@@ -46,6 +46,16 @@ rexec <host> script --python ./train.py -- --epochs 10
 rexec <host> python install
 rexec <host> python status
 
+# Zero-deploy direct SSH execution (no remote worker upload; default on Windows remotes)
+rexec <host> run --direct -- "hostname"
+
+# Windows remote: runs pwsh -EncodedCommand with UTF-8 output & auto-retry (zero files written)
+rexec nolan-win run -- "Get-ComputerInfo | Select-Object CsName"
+rexec nolan-win script ./check.ps1 -- --verbose
+
+# Control initial SSH handshake retries (default 5 for transient Modern Standby banner stalls)
+rexec --connect-retries 12 nolan-win run -- "hostname"
+
 # List hosts from ~/.ssh/config
 rexec list
 
@@ -88,6 +98,9 @@ rexec -q <host> run -- "echo hi"
 |--------|-------------|
 | `--sync LOCAL:REMOTE` | rsync a local **file or folder** to the remote before running. Folders sync *contents*; a single file is sent as-is. |
 | `--delete` | With `--sync` on a folder: remove host files the local tree does not have. Off by default, because deleting on the host is not recoverable and a mistyped path would do it. |
+| `--direct` | Run directly over SSH without deploying/launching the remote worker (zero remote disk writes; default on Windows remotes via `pwsh -EncodedCommand` with UTF-8 output). |
+| `--worker` | Force worker mode (including on Windows remotes where `--direct` is the default). |
+| `--shell SHELL` | Shell override for direct mode (`pwsh`, `powershell`, `cmd`, `sh`, `bash`). |
 | `-e KEY=VALUE` / `--env KEY=VALUE` | Set an env var on the remote command. Repeatable. Secrets never appear in the remote `ps`. |
 | `--env-file PATH` | Read `KEY=VALUE` lines from a local file (supports `#` comments and `export ` prefix). Repeatable. |
 | `-- <command...>` | Command to run on the remote (joined; executed by the worker from a private script file). |
@@ -102,6 +115,7 @@ rexec -q <host> run -- "echo hi"
 | `--no-history` | Do not record this run in the local execution history (same as `REXEC_HISTORY=0`) |
 | `--reveal-secrets` | Print secret values (env vars) instead of `***`; they are recorded locally either way |
 | `--socks5 HOST:PORT` | Route the first hop through this SOCKS5 proxy (no-auth); overrides ssh-config `ProxyCommand`, and is passed to rsync's ssh for `--sync`. Also `REXEC_SOCKS5` |
+| `--connect-retries N` | Max attempts when the initial SSH handshake stalls/drops after TCP connect (e.g. Windows Modern Standby banner timeouts). Default `5` (`1` disables retries; also `REXEC_CONNECT_RETRIES`). Never retries auth or host-key failures. |
 | `-q` / `--quiet` | Suppress remaining warning/progress lines (errors are never suppressed) |
 
 ### `plan` — dry run (no execution, no deploy)
@@ -203,8 +217,8 @@ rexec dev run --sync ./src:/opt/app/src -- "make build"
 rexec dev run --sync ./deploy.sh:/opt/app/deploy.sh -- "bash /opt/app/deploy.sh"
 ```
 
-- Folders use `rsync --delete`: remote files absent locally are removed — keep the remote path dedicated to your project.
-- **Syncing a folder is destructive**: the remote path is used verbatim, and `--delete` removes everything under it that is absent locally — including `~/.rexec/**`: the 7 MiB worker binary and, once installed, the ~105 MiB managed Python runtime. Recovery is a full reinstall, i.e. a re-download.
+- Folders copy **without** deleting remote-only files by default; pass `--delete` explicitly if you want a destructive mirror.
+- **When `--delete` is passed on a folder**, remote files absent locally are removed — including `~/.rexec/**` if you target `$HOME` — so keep mirror targets dedicated to your project.
 - For a single file, the remote **parent directory must exist** (rsync does not create it).
 
 ## Tips
@@ -223,7 +237,7 @@ rexec dev run --sync ./deploy.sh:/opt/app/deploy.sh -- "bash /opt/app/deploy.sh"
 ## Prerequisites
 
 - Local (macOS/Linux/Windows): `curl`, SSH keys (Windows locals: identity-file/default-key auth only — agent auth is unix-socket only). `rsync` too — on Windows get it from MSYS2 (`pacman -S rsync`) or WSL; without it `--sync`/folder sync are unavailable.
-- Remote: Linux/macOS supported — `rsync`, `sh`, `tar` (`rexec <host> init` verifies/installs; `tar` unpacks the managed Python runtime). Remote Windows is experimental: it compiles, but is not live-verified and disconnect survival is not guaranteed; `--sync`/`script` cannot target a Windows remote.
+- Remote: Linux/macOS supported for full worker mode + `--sync`/`script` (`rsync`, `sh`, `tar`). **Windows remotes work out of the box in zero-deploy direct mode** (`run` and `script` use `pwsh -NoProfile -NonInteractive -EncodedCommand` with UTF-8 output and automatic fallback to `powershell`, writing zero files to Windows; pass `--worker` only if you explicitly want experimental `rexec.exe` deployment).
 - Managed Python runtime (`script --python`, or the `.py` auto-fallback on a host without `python3`): Linux remotes only. First use per host downloads ~33 MiB locally, uploads ~33 MiB and unpacks ~105 MiB on the remote (x86_64 glibc); it is cached by Python version under `~/.rexec/py/<key>/`, with the local copy in `~/.rexec/cache/<asset>`.
 - Windows locals: use MSYS2/WSL-style `--sync` paths (`/c/proj:/remote/dir`). A drive path (`C:\proj:...`) is rejected, because `LOCAL:REMOTE` splitting would read `C` as the host.
 - Cross-platform (e.g. macOS local → Linux remote) works out of the box: the worker is downloaded from GitHub Releases (needs a released tag matching the rexec version; cached in `~/.rexec/cache/`). Same-platform pairs deploy the running binary directly.

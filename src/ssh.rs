@@ -368,12 +368,62 @@ pub async fn connect(remote: &RemoteHost) -> Result<SshSession> {
     connect_traced(remote, &mut diagnostics::Trace::default()).await
 }
 
-/// [`connect`] with a decision trace.
+/// True when a connection failure happened *during* the SSH handshake/banner
+/// exchange after TCP was already open (e.g. Windows Modern Standby throttling
+/// sshd so the banner never arrives, or a transient mid-handshake reset/EOF).
+///
+/// Permanent failures — host key verification / MITM rejections, authentication
+/// denials, TCP connect failures / timeouts, and SOCKS5 errors — return `false`
+/// so they fail immediately on attempt 1.
+fn is_retryable_connect_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_lowercase();
+    if !msg.contains("ssh handshake") {
+        return false;
+    }
+    const PERMANENT: &[&str] = &[
+        "host key",
+        "mitm",
+        "known_hosts",
+        "unknownkey",
+        "rejected",
+        "key verification",
+        "authentication",
+        "authenticating",
+        "permission denied",
+    ];
+    !PERMANENT.iter().any(|needle| msg.contains(needle))
+}
+
+/// [`connect`] with a decision trace and automatic retry on transient SSH
+/// handshake/banner timeouts (e.g. Windows Modern Standby).
 ///
 /// Records the route (direct or jump chain), the TCP/handshake outcome (only
 /// failures are interesting), the known_hosts decision, and every authentication
 /// attempt, so a failure can print its full context in one shot.
 pub async fn connect_traced(
+    remote: &RemoteHost,
+    trace: &mut diagnostics::Trace,
+) -> Result<SshSession> {
+    let max_attempts = crate::connect_retries().max(1);
+    for attempt in 1..=max_attempts {
+        match connect_traced_once(remote, trace).await {
+            Ok(session) => return Ok(session),
+            Err(err) if attempt < max_attempts && is_retryable_connect_error(&err) => {
+                trace.add(format!(
+                    "connect: transient SSH handshake failure (attempt {attempt}/{max_attempts}), retrying in 2s"
+                ));
+                crate::progress!(
+                    "⚠ SSH handshake timed out/dropped (attempt {attempt}/{max_attempts}), retrying in 2s..."
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop runs at least once because max_attempts >= 1")
+}
+
+async fn connect_traced_once(
     remote: &RemoteHost,
     trace: &mut diagnostics::Trace,
 ) -> Result<SshSession> {
@@ -710,7 +760,8 @@ where
         .trim_end_matches(']')
         .to_string();
 
-    // 2. SSH handshake with 15s timeout
+    // 2. SSH handshake with 10s timeout (fast enough for Modern Standby retries
+    //    while still 20x longer than any normal WAN handshake)
     let started = std::time::Instant::now();
     let handler = ClientHandler {
         host: tcp_host,
@@ -719,11 +770,11 @@ where
     };
     let notes = Arc::clone(&handler.notes);
     let handshake = tokio::time::timeout(
-        Duration::from_secs(15),
+        Duration::from_secs(10),
         russh::client::connect_stream(config, stream, handler),
     )
     .await
-    .with_context(|| format!("SSH handshake timed out (15s) with {}", addr))
+    .with_context(|| format!("SSH handshake timed out (10s) with {}", addr))
     .and_then(|r| r.with_context(|| format!("SSH handshake with {}", addr)));
 
     // The handler — which owns the known_hosts notes — is consumed by the
@@ -1065,19 +1116,27 @@ pub async fn ensure_remote_binary(
 /// [`ensure_remote_binary`] with a decision trace: records the detected remote
 /// platform, the remote home probe, the version comparison, the worker-source
 /// decision, and the upload outcome.
+#[allow(dead_code)]
 pub async fn ensure_remote_binary_traced(
     session: &mut client::Handle<ClientHandler>,
     host: &str,
     trace: &mut diagnostics::Trace,
 ) -> Result<RemoteEnv> {
+    let remote_asset = detect_remote_asset(session, trace).await?;
+    ensure_remote_binary_for_asset(session, host, remote_asset, trace).await
+}
+
+/// Same as [`ensure_remote_binary_traced`] when the caller has already run
+/// [`detect_remote_asset`] — avoids a duplicate platform-probe round trip.
+pub async fn ensure_remote_binary_for_asset(
+    session: &mut client::Handle<ClientHandler>,
+    host: &str,
+    remote_asset: String,
+    trace: &mut diagnostics::Trace,
+) -> Result<RemoteEnv> {
     let local_version = env!("CARGO_PKG_VERSION");
     let expected = format!("rexec {}", local_version);
 
-    // Detect the platform FIRST: the POSIX probe below must not run on a
-    // Windows remote — `2>/dev/null` is not a cmd/PowerShell redirect (cmd
-    // would create a stray `<drive>:\dev\null` when `<drive>:\dev` exists),
-    // and the round trip is wasted there anyway.
-    let remote_asset = detect_remote_asset(session, trace).await?;
     let is_windows = remote_asset.starts_with("windows-");
 
     if is_windows {
@@ -1244,7 +1303,7 @@ fn unsupported_platform(probe: &str) -> anyhow::Error {
 /// is invoked explicitly because the remote's default SSH shell may be
 /// PowerShell, where `%PROCESSOR_ARCHITECTURE%` is not expanded by the shell
 /// itself but a nested `cmd /c` does expand it.
-async fn detect_remote_asset(
+pub async fn detect_remote_asset(
     session: &client::Handle<ClientHandler>,
     trace: &mut diagnostics::Trace,
 ) -> Result<String> {
@@ -1285,6 +1344,16 @@ async fn detect_remote_asset(
             ))
         }
     }
+}
+
+/// Read-only check for PowerShell 7 (`pwsh`) on a Windows remote.
+/// Uses `cmd /c where.exe` so it works identically under both cmd.exe and
+/// PowerShell default SSH shells without mutating anything.
+pub async fn probe_windows_pwsh(session: &client::Handle<ClientHandler>) -> bool {
+    exec_remote(session, r#"cmd /c "where.exe pwsh >nul 2>nul && echo PWSH_OK""#)
+        .await
+        .unwrap_or_default()
+        .contains("PWSH_OK")
 }
 
 /// Download the prebuilt worker for `asset` (e.g. "linux-amd64") from GitHub
@@ -1815,5 +1884,36 @@ mod tests {
             ),
             "'C:\\Users\\x\\.rexec\\rexec.exe' is not recognized as an internal or external command"
         );
+    }
+
+    #[test]
+    fn test_is_retryable_connect_error() {
+        // Transient post-TCP handshake errors ARE retryable (Modern Standby banner stalls).
+        assert!(is_retryable_connect_error(&anyhow!(
+            "SSH handshake timed out (10s) with 192.168.5.11:22"
+        )));
+        assert!(is_retryable_connect_error(&anyhow!(
+            "SSH handshake with 192.168.5.11:22: Connection reset by peer"
+        )));
+        assert!(is_retryable_connect_error(&anyhow!(
+            "SSH handshake with 192.168.5.11:22: unexpected end of file"
+        )));
+
+        // Permanent errors must NEVER be retried.
+        assert!(!is_retryable_connect_error(&anyhow!(
+            "SSH handshake with 192.168.5.11:22: Host key changed (possible MITM)"
+        )));
+        assert!(!is_retryable_connect_error(&anyhow!(
+            "SSH handshake with 192.168.5.11:22: Host key rejected"
+        )));
+        assert!(!is_retryable_connect_error(&anyhow!(
+            "Authenticating to 192.168.5.11:22: Permission denied"
+        )));
+        assert!(!is_retryable_connect_error(&anyhow!(
+            "TCP connect timed out (15s) to 192.168.5.11:22"
+        )));
+        assert!(!is_retryable_connect_error(&anyhow!(
+            "SOCKS5 handshake with 127.0.0.1:1080 timed out (15s)"
+        )));
     }
 }
