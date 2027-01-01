@@ -6,17 +6,19 @@ A CLI to sync local files/folders and run commands on remote hosts over SSH, des
 
 ## Features
 
-- **Folder/file sync**: rsync a local file or folder to the remote before running
-- **Script run**: one-command sync + run a local script (`script` subcommand)
+- **Folder/file sync**: rsync a local file or folder to the remote before running (`--sync`)
+- **Built-in SFTP `push`/`pull`**: transfer single files to/from any remote (`rexec <host> push <LOCAL> <REMOTE>` / `pull <REMOTE> <LOCAL>`) with `~/` expansion and atomic swap — zero `rsync` required, works on Linux, macOS, and Windows
+- **Zero-deploy direct mode & Windows support**: `--direct` executes over SSH without deploying a remote worker; on Windows remotes it is the default and runs `pwsh -EncodedCommand` (with UTF-8 output and `powershell` fallback), writing zero files to the remote. Transient post-TCP handshake/banner stalls auto-retry (`--connect-retries`, default 5)
+- **Script run**: one-command sync + run a local script (`script` subcommand; `--direct` runs without remote writes)
 - **Bundled Python runtime**: a pinned CPython for Linux remotes, so `rexec <host> script --python foo.py` runs without any Python on the host, with `python install`/`python status` to pre-warm or inspect it
-- **Host listing**: list SSH hosts from `~/.ssh/config` (`list` subcommand)
+- **Host listing & concurrent reachability probe**: list SSH hosts from `~/.ssh/config` with optional resolved jump/SOCKS5 routes (`rexec list --route`), and concurrently probe reachability, latency, and OS (`rexec ping [TARGETS...]`)
 - **Disconnect resilience**: remote worker ignores SIGHUP and SIGPIPE and writes to a log; CLI reconnects with backoff and resumes from the last byte (Linux/macOS remotes; Windows remotes are experimental and do not guarantee disconnect survival)
 - **Auto binary deploy**: deploys a version-matched worker to the remote on first use — uploads itself when platforms match, otherwise downloads the prebuilt worker from GitHub Releases (e.g. macOS local → Linux remote)
 - **Secrets/command out of argv**: env vars and the command are sent over stdin and the command runs from a private script file — neither appears on any cmdline, so `pkill -f`/`pgrep -f` can't match them by command content (env vars are still visible in `/proc/<pid>/environ` to the same user)
 - **SSH config**: resolves host aliases from `~/.ssh/config` (Include-expanded); `user@host:port` literals work everywhere (run **and** sync). An unknown alias is an error with near-miss suggestions — it is never silently treated as a raw hostname (use `user@host` for literal hosts)
 - **Silent on success, full context on failure**: a successful run prints only the command's own stdout/stderr; `-v` adds the decision trace (resolution, auth, deploy, reconnect). Failures always print the error plus that trace in one shot, and a non-zero remote exit prints a one-line warning with the remote log path
 - **Dry run**: `plan` shows resolution, platform, deploy decision and launch command without executing or deploying
-- **Execution history**: every `run`/`script` that reaches the remote is recorded locally (`~/.rexec/history`) — command and env verbatim, output capped at 1 MiB per stream (head+tail), exit code/timing/decision trace — and queried with `rexec history list|show|grep|stats|fetch|prune`; `--no-history` or `REXEC_HISTORY=0` turns recording off. Failures before the worker is contacted (unknown alias, bad `--sync` path, malformed `-e`) are not recorded
+- **Execution history**: every `run`/`script` that reaches the remote is recorded locally (`~/.rexec/history`) — command and env verbatim, output capped at 1 MiB per stream (head+tail), exit code/timing/decision trace — and queried with `rexec history list|show|grep|stats|fetch|prune`; auto-prunes in the background when >24h since last prune or `index.jsonl` > 16 MiB (defaults `REXEC_HISTORY_KEEP_DAYS=30`, `REXEC_HISTORY_MAX_MB=200`, `0` disables); `--no-history` or `REXEC_HISTORY=0` turns recording off. Failures before the worker is contacted (unknown alias, bad `--sync` path, malformed `-e`) are not recorded
 - **Machine-readable**: `--json` emits one JSON summary line on stderr (stdout stays pure command output; `run`/`script`/`plan`/`init` only)
 - **Quiet mode**: `-q` suppresses the remaining warning/progress lines (errors are never suppressed)
 
@@ -68,9 +70,18 @@ rexec <host> script --python ./train.py -- --epochs 10
 rexec <host> python install
 rexec <host> python status
 
-# List hosts from ~/.ssh/config
+# List hosts from ~/.ssh/config (with optional resolved jump/SOCKS5 route)
 rexec list
+rexec list --route
 rexec list my-server
+
+# Concurrent read-only SSH reachability + latency + OS probe
+rexec ping
+rexec ping my-server staging --timeout 5 -j 8
+
+# Single-file SFTP push / pull (no rsync required; works on Linux/macOS/Windows)
+rexec my-server push ./artifact.tar.gz ~/uploads/
+rexec my-server pull ~/logs/app.log ./app.log
 
 # Inspect past runs (local record: command, env, output, exit, trace)
 rexec history list -n 10
@@ -131,6 +142,7 @@ On Windows the local side of `--sync` must be an MSYS2/WSL-style path (`/c/proj`
 | `--no-history` | Do not record this run in the local execution history (same as `REXEC_HISTORY=0`); reading `rexec history …` still works |
 | `--socks5 HOST:PORT` | Route the first hop through this SOCKS5 proxy (no-auth). Overrides ssh-config `ProxyCommand`; also settable via `REXEC_SOCKS5`. With `ProxyJump`, the proxy covers the first jump leg, and `--sync` passes it to rsync's ssh as a `-o ProxyCommand=…` |
 | `--reveal-secrets` | Print secret values (env vars) instead of `***` in output. Values are **recorded** locally either way; without this flag every printed surface masks them |
+| `--connect-retries N` | Max attempts for transient post-TCP SSH handshake/banner timeouts (default `5`; `1` disables; also `REXEC_CONNECT_RETRIES`) |
 | `-q` / `--quiet` | Suppress the remaining warning/progress lines. Errors are never suppressed |
 
 Run/plan/sync/script usage is unchanged otherwise: `rexec [-p PORT] [-v] [--json] [--no-history] [--reveal-secrets] [--socks5 HOST:PORT] <alias|user@host:port> <subcommand> ...`.
@@ -170,8 +182,9 @@ Reads `~/.ssh/config` (Include-expanded) and prints the host inventory. The defa
 
 ```bash
 rexec list                      # alias, host:port, description
-rexec list --long               # + user, identity
-rexec list my-server            # resolved details for one alias
+rexec list --route              # + resolved jump/SOCKS5 route
+rexec list --long               # + user, identity (combinable with --route)
+rexec list my-server            # resolved details (incl. route) for one alias
 rexec list --filter prod        # substring over alias/host:port/user/description
 rexec list -f 'web*' -f staging # repeatable; every pattern must match (globs hit alias/hostname/host:port)
 rexec list -f 26001             # the port is visible in the table, so it is searchable
@@ -220,6 +233,7 @@ rexec history prune --keep-days 7 --max-mb 500
 ```
 
 - **Capture cap**: each stream is capped at 1 MiB — the head and the tail are kept and the middle is replaced by a `… [N bytes omitted] …` marker, so one chatty run cannot fill the disk while its start and its failure stay readable. `stdout_bytes`/`stderr_bytes` in the record are the true byte totals even when the capture was capped: `show` marks a truncated stream and `stats` sums the true totals.
+- **Automatic pruning**: after recording a run, rexec opportunistically runs `prune` at most once every 24 hours (or immediately if `index.jsonl` exceeds 16 MiB), keeping up to 30 days and 200 MiB by default. Override with `REXEC_HISTORY_KEEP_DAYS` / `REXEC_HISTORY_MAX_MB` (set either to `0` to disable).
 - **Switches**: `--no-history` disables recording for one invocation; `REXEC_HISTORY=0` disables it for the whole environment. Both leave reading (`rexec history …`) and pruning fully working.
 - **Secrets: recorded locally, never printed by default.** Env values (from `-e/--env`/`--env-file`) and the command text are stored VERBATIM in the owner-only history tree (`~/.rexec/history` 0700, files 0600, nothing leaves the machine) — that is deliberate, so a past run can be analyzed. Every surface rexec PRINTS masks env values as `***` (the `history` views, `--meta`, `history grep` match lines, and the `-e`/env-file parse warnings, which would otherwise echo the value that failed to parse) so a key cannot reach terminal scrollback, CI logs or an agent transcript just because rexec ran; `--reveal-secrets` opts into the plaintext. Caveats: the command TEXT is shown as-is (put secrets in `-e`/`--env-file` rather than inline), and a captured stream (`history show --stdout/--stderr`) is the remote command's own output — rexec cannot know which bytes of it are secret. Use `--no-history` / `REXEC_HISTORY=0` for a run whose arguments or output must not be persisted at all.
 - **`fetch` prints the worker's raw binary frame stream** (the same bytes the CLI decodes live) — it is not decoded output; `show --stdout/--stderr` is the decoded capture. A missing pid (the worker never started) or a Windows remote fails with a clear message instead of guessing a path.

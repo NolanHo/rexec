@@ -360,6 +360,44 @@ enum Action {
         /// Keep hosts whose resolved port equals PORT
         #[arg(long = "port", value_name = "PORT")]
         port: Option<u16>,
+
+        /// Also show the resolved route column (`direct`, `via socks5 ...`,
+        /// or `via jump → ...`)
+        #[arg(long = "route")]
+        route: bool,
+    },
+
+    /// Copy a local file to the remote host over SFTP (no rsync required)
+    Push {
+        /// Local file path to upload
+        local: PathBuf,
+
+        /// Remote destination path (file or existing directory; `~/` supported)
+        remote: String,
+    },
+
+    /// Copy a remote file to the local machine over SFTP (no rsync required)
+    Pull {
+        /// Remote file path to download (`~/` supported)
+        remote: String,
+
+        /// Local destination path (file or existing directory)
+        local: PathBuf,
+    },
+
+    /// Probe SSH reachability, latency, and OS for configured hosts (read-only)
+    Ping {
+        /// Optional host aliases, literal targets, or substring/glob filters
+        /// (defaults to all concrete aliases in ~/.ssh/config)
+        targets: Vec<String>,
+
+        /// Per-host timeout in seconds (connect + OS probe)
+        #[arg(long = "timeout", default_value_t = 5)]
+        timeout: u64,
+
+        /// Maximum concurrent host probes
+        #[arg(short = 'j', long = "concurrency", default_value_t = 8)]
+        concurrency: usize,
     },
 
     /// Show what a run WOULD do — resolution, deploy decision, launch command —
@@ -3454,6 +3492,7 @@ Host js4\n  HostName 192.168.4.70\n  Port 42200\n  User zengqixin\n";
             port: 22,
             user: user.to_string(),
             identity: None,
+            route: "direct".to_string(),
             description: desc.map(str::to_string),
         }
     }
@@ -4447,6 +4486,62 @@ Host js4\n  HostName 192.168.4.70\n  Port 42200\n  User zengqixin\n";
     fn test_history_show_rejects_multiple_selectors() {
         let err = history_show("20260922T041533Z-1", true, true, false, false).unwrap_err();
         assert!(err.to_string().contains("at most one"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_push_pull_ping_list_route_cli() {
+        let cli = Cli::parse_from(["rexec", "nolan-lab", "push", "/tmp/a", "~/b"]);
+        assert_eq!(cli.host.as_deref(), Some("nolan-lab"));
+        match cli.action {
+            Action::Push { local, remote } => {
+                assert_eq!(local, PathBuf::from("/tmp/a"));
+                assert_eq!(remote, "~/b");
+            }
+            _ => panic!("expected push"),
+        }
+
+        let cli = Cli::parse_from(["rexec", "nolan-lab", "pull", "~/b", "/tmp/c"]);
+        assert_eq!(cli.host.as_deref(), Some("nolan-lab"));
+        match cli.action {
+            Action::Pull { remote, local } => {
+                assert_eq!(remote, "~/b");
+                assert_eq!(local, PathBuf::from("/tmp/c"));
+            }
+            _ => panic!("expected pull"),
+        }
+
+        let cli = Cli::parse_from([
+            "rexec",
+            "ping",
+            "nolan-lab",
+            "nolan-debian",
+            "--timeout",
+            "3",
+            "-j",
+            "4",
+        ]);
+        assert!(cli.host.is_none());
+        match cli.action {
+            Action::Ping {
+                targets,
+                timeout,
+                concurrency,
+            } => {
+                assert_eq!(targets, vec!["nolan-lab", "nolan-debian"]);
+                assert_eq!(timeout, 3);
+                assert_eq!(concurrency, 4);
+            }
+            _ => panic!("expected ping"),
+        }
+
+        let cli = Cli::parse_from(["rexec", "list", "--route", "-f", "nolan"]);
+        match cli.action {
+            Action::List { route, filter, .. } => {
+                assert!(route);
+                assert_eq!(filter, vec!["nolan"]);
+            }
+            _ => panic!("expected list"),
+        }
     }
 
     #[test]
@@ -6057,6 +6152,8 @@ struct HostEntry {
     user: String,
     /// Resolved `IdentityFile` (first one configured), shown in `--long`.
     identity: Option<String>,
+    /// Resolved route label (`direct`, `via socks5 ...`, `via jump → ...`).
+    route: String,
     description: Option<String>,
 }
 
@@ -6254,17 +6351,44 @@ fn host_matches(
     })
 }
 
+/// Resolve the display route label for an ssh-config host entry without
+/// printing warnings (used by `rexec list` and `rexec ping`).
+fn entry_route_label(params: &ssh2_config::HostParams, config: &SshConfig) -> String {
+    match resolve_jump_chain(params, config, 0) {
+        Ok((jump, _)) => {
+            let socks5 = if jump.is_empty() {
+                explicit_socks5().or_else(|| proxy_command_socks5(params))
+            } else {
+                None
+            };
+            let dummy = RemoteHost {
+                hostname: params.host_name.clone().unwrap_or_default(),
+                port: params.port,
+                user: params.user.clone(),
+                identity_files: Vec::new(),
+                jump,
+                jump_specs: Vec::new(),
+                alias: None,
+                socks5,
+            };
+            jump_chain_label(&dummy)
+        }
+        Err(_) => "invalid ProxyJump".to_string(),
+    }
+}
+
 /// `rexec list`: the host inventory.
 ///
 /// Two stages by design: the default table is `ALIAS  HOST:PORT  DESCRIPTION`
 /// — the port is part of the identity of a host (one gateway address carries a
 /// different forwarded port per machine), so it is shown alongside the hostname;
-/// `--long` adds user/identity, and passing an alias prints the resolved details
-/// for that one host. stdout carries the table (or the `--json` array) and
-/// nothing else.
+/// `--long` adds user/identity, `--route` adds the resolved jump/SOCKS5 route,
+/// and passing an alias prints the resolved details for that one host. stdout
+/// carries the table (or the `--json` array) and nothing else.
 fn list_hosts(
     alias: Option<&str>,
     long: bool,
+    show_route: bool,
     filter: &[String],
     user: Option<&str>,
     port: Option<u16>,
@@ -6278,7 +6402,9 @@ fn list_hosts(
         let host = p.host_name.clone().unwrap_or_else(|| a.to_string());
         let port = p.port.unwrap_or(22);
         let user = p.user.clone().unwrap_or(default_user);
+        let route = entry_route_label(&p, &config);
         println!("{:<24} {}@{}:{}", a, user, host, port);
+        println!("{:<24} route: {}", "", route);
         if let Some(id) = &p.identity_file
             && let Some(first) = id.first()
         {
@@ -6313,6 +6439,7 @@ fn list_hosts(
             .host_name
             .clone()
             .unwrap_or_else(|| alias.split_whitespace().next().unwrap_or("").to_string());
+        let route = entry_route_label(&params, &config);
         entries.push(HostEntry {
             description: patterns.iter().find_map(|p| descriptions.get(p).cloned()),
             alias,
@@ -6324,6 +6451,7 @@ fn list_hosts(
                 .as_ref()
                 .and_then(|v| v.first())
                 .map(|p| p.display().to_string()),
+            route,
         });
     }
     let total = entries.len();
@@ -6339,6 +6467,7 @@ fn list_hosts(
                     "port": e.port,
                     "user": e.user,
                     "identity": e.identity,
+                    "route": e.route,
                     "description": e.description,
                 })
             })
@@ -6361,41 +6490,440 @@ fn list_hosts(
     }
 
     // Host:port is stage one (the port is part of which machine this is);
-    // user/identity are stage two.
-    if long {
-        println!(
-            "{:<24} {:<32} {:<12} {:<30} DESCRIPTION",
-            "ALIAS", "HOST:PORT", "USER", "IDENTITY"
-        );
-        for e in &entries {
+    // user/identity are stage two; --route adds the resolved jump/SOCKS5 path.
+    match (long, show_route) {
+        (true, true) => {
             println!(
-                "{:<24} {:<32} {:<12} {:<30} {}",
-                e.alias,
-                e.address(),
-                e.user,
-                e.identity
-                    .as_deref()
-                    .map(|i| single_line(i, 28))
-                    .unwrap_or_else(|| "-".to_string()),
-                e.description
-                    .as_deref()
-                    .map(|d| single_line(d, 60))
-                    .unwrap_or_default()
+                "{:<24} {:<32} {:<34} {:<12} {:<30} DESCRIPTION",
+                "ALIAS", "HOST:PORT", "ROUTE", "USER", "IDENTITY"
             );
+            for e in &entries {
+                println!(
+                    "{:<24} {:<32} {:<34} {:<12} {:<30} {}",
+                    e.alias,
+                    e.address(),
+                    single_line(&e.route, 32),
+                    e.user,
+                    e.identity
+                        .as_deref()
+                        .map(|i| single_line(i, 28))
+                        .unwrap_or_else(|| "-".to_string()),
+                    e.description
+                        .as_deref()
+                        .map(|d| single_line(d, 60))
+                        .unwrap_or_default()
+                );
+            }
+        }
+        (true, false) => {
+            println!(
+                "{:<24} {:<32} {:<12} {:<30} DESCRIPTION",
+                "ALIAS", "HOST:PORT", "USER", "IDENTITY"
+            );
+            for e in &entries {
+                println!(
+                    "{:<24} {:<32} {:<12} {:<30} {}",
+                    e.alias,
+                    e.address(),
+                    e.user,
+                    e.identity
+                        .as_deref()
+                        .map(|i| single_line(i, 28))
+                        .unwrap_or_else(|| "-".to_string()),
+                    e.description
+                        .as_deref()
+                        .map(|d| single_line(d, 60))
+                        .unwrap_or_default()
+                );
+            }
+        }
+        (false, true) => {
+            println!(
+                "{:<24} {:<32} {:<34} DESCRIPTION",
+                "ALIAS", "HOST:PORT", "ROUTE"
+            );
+            for e in &entries {
+                println!(
+                    "{:<24} {:<32} {:<34} {}",
+                    e.alias,
+                    e.address(),
+                    single_line(&e.route, 32),
+                    e.description
+                        .as_deref()
+                        .map(|d| single_line(d, 60))
+                        .unwrap_or_default()
+                );
+            }
+        }
+        (false, false) => {
+            println!("{:<24} {:<32} DESCRIPTION", "ALIAS", "HOST:PORT");
+            for e in &entries {
+                println!(
+                    "{:<24} {:<32} {}",
+                    e.alias,
+                    e.address(),
+                    e.description
+                        .as_deref()
+                        .map(|d| single_line(d, 60))
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `rexec <host> push <LOCAL> <REMOTE>`: upload a single file over SFTP.
+async fn run_push(
+    remote: &RemoteHost,
+    host: &str,
+    local: &Path,
+    remote_path: &str,
+    trace: &mut diagnostics::Trace,
+) -> Result<()> {
+    let started = Instant::now();
+    let session = ssh::connect_traced(remote, trace).await?;
+    let (dest, bytes) = ssh::sftp_push(&session, local, remote_path, trace).await?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if JSON_SUMMARY.load(Ordering::Relaxed) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "action": "push",
+                "host": host,
+                "resolved": resolved_label(remote),
+                "route": jump_chain_label(remote),
+                "local": local.display().to_string(),
+                "remote": dest,
+                "bytes": bytes,
+                "duration_ms": duration_ms,
+                "ok": true,
+            })
+        );
+    } else if !QUIET.load(Ordering::Relaxed) {
+        println!(
+            "pushed {} -> {}:{} ({} B, {} ms)",
+            local.display(),
+            host,
+            dest,
+            bytes,
+            duration_ms
+        );
+    }
+    Ok(())
+}
+
+/// `rexec <host> pull <REMOTE> <LOCAL>`: download a single file over SFTP.
+async fn run_pull(
+    remote: &RemoteHost,
+    host: &str,
+    remote_path: &str,
+    local: &Path,
+    trace: &mut diagnostics::Trace,
+) -> Result<()> {
+    let started = Instant::now();
+    let session = ssh::connect_traced(remote, trace).await?;
+    let (src, dest, bytes) = ssh::sftp_pull(&session, remote_path, local, trace).await?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if JSON_SUMMARY.load(Ordering::Relaxed) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "action": "pull",
+                "host": host,
+                "resolved": resolved_label(remote),
+                "route": jump_chain_label(remote),
+                "remote": src,
+                "local": dest.display().to_string(),
+                "bytes": bytes,
+                "duration_ms": duration_ms,
+                "ok": true,
+            })
+        );
+    } else if !QUIET.load(Ordering::Relaxed) {
+        println!(
+            "pulled {}:{} -> {} ({} B, {} ms)",
+            host,
+            src,
+            dest.display(),
+            bytes,
+            duration_ms
+        );
+    }
+    Ok(())
+}
+
+/// Concrete (non-wildcard) SSH aliases from `~/.ssh/config`, preserving config
+/// order and deduplicating.
+fn concrete_config_entries() -> Result<(PathBuf, SshConfig, Vec<HostEntry>)> {
+    let (path, config) = load_user_ssh_config()?;
+    let descriptions = host_descriptions(&path);
+    let default_user = default_user();
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for host in config.get_hosts() {
+        for clause in &host.pattern {
+            if clause.negated
+                || clause.pattern == "*"
+                || clause.pattern.contains('*')
+                || clause.pattern.contains('?')
+            {
+                continue;
+            }
+            if !seen.insert(clause.pattern.clone()) {
+                continue;
+            }
+            let params = config.query(&clause.pattern);
+            let hostname = params
+                .host_name
+                .clone()
+                .unwrap_or_else(|| clause.pattern.clone());
+            entries.push(HostEntry {
+                description: descriptions.get(&clause.pattern).cloned(),
+                route: entry_route_label(&params, &config),
+                alias: clause.pattern.clone(),
+                hostname,
+                port: params.port.unwrap_or(22),
+                user: params.user.clone().unwrap_or_else(|| default_user.clone()),
+                identity: params
+                    .identity_file
+                    .as_ref()
+                    .and_then(|v| v.first())
+                    .map(|p| p.display().to_string()),
+            });
+        }
+    }
+    Ok((path, config, entries))
+}
+
+struct PingOutcome {
+    index: usize,
+    alias: String,
+    hostname: String,
+    port: u16,
+    user: String,
+    route: String,
+    ok: bool,
+    status: &'static str,
+    latency_ms: u64,
+    platform: Option<String>,
+    asset: Option<String>,
+    error: Option<String>,
+}
+
+/// `rexec ping [TARGETS...]`: concurrent read-only SSH reachability + latency
+/// + platform probe across configured hosts (or explicit targets).
+async fn run_ping(
+    host_arg: Option<&str>,
+    targets: &[String],
+    timeout_secs: u64,
+    concurrency: usize,
+    explicit_retries: Option<usize>,
+    port_override: Option<u16>,
+) -> Result<()> {
+    let mut selectors: Vec<String> = Vec::new();
+    if let Some(h) = host_arg {
+        selectors.push(h.to_string());
+    }
+    selectors.extend(targets.iter().cloned());
+
+    let mut chosen: Vec<(String, RemoteHost)> = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
+
+    if selectors.is_empty() {
+        let (_, _, entries) = concrete_config_entries()?;
+        for e in entries {
+            let mut t = diagnostics::Trace::default();
+            if let Ok(remote) = resolve_host(&e.alias, port_override, &mut t)
+                && seen_names.insert(e.alias.clone())
+            {
+                chosen.push((e.alias, remote));
+            }
         }
     } else {
-        println!("{:<24} {:<32} DESCRIPTION", "ALIAS", "HOST:PORT");
-        for e in &entries {
-            println!(
-                "{:<24} {:<32} {}",
-                e.alias,
-                e.address(),
-                e.description
+        let config_data = concrete_config_entries().ok();
+        for sel in &selectors {
+            let is_exact_or_literal = is_literal_host(sel)
+                || sel.parse::<std::net::Ipv6Addr>().is_ok()
+                || config_data
+                    .as_ref()
+                    .is_some_and(|(_, _, entries)| entries.iter().any(|e| e.alias == *sel));
+            if is_exact_or_literal {
+                let mut t = diagnostics::Trace::default();
+                let remote = resolve_host(sel, port_override, &mut t)?;
+                if seen_names.insert(sel.clone()) {
+                    chosen.push((sel.clone(), remote));
+                }
+            } else if let Some((path, config, entries)) = &config_data {
+                let matched: Vec<&HostEntry> = entries
+                    .iter()
+                    .filter(|e| host_matches(e, std::slice::from_ref(sel), None, None))
+                    .collect();
+                if matched.is_empty() {
+                    return Err(alias_miss_error(sel, &defined_aliases(config), path));
+                }
+                for e in matched {
+                    let mut t = diagnostics::Trace::default();
+                    let remote = resolve_host(&e.alias, port_override, &mut t)?;
+                    if seen_names.insert(e.alias.clone()) {
+                        chosen.push((e.alias.clone(), remote));
+                    }
+                }
+            } else {
+                let mut t = diagnostics::Trace::default();
+                let remote = resolve_host(sel, port_override, &mut t)?;
+                if seen_names.insert(sel.clone()) {
+                    chosen.push((sel.clone(), remote));
+                }
+            }
+        }
+    }
+
+    if chosen.is_empty() {
+        if JSON_SUMMARY.load(Ordering::Relaxed) {
+            println!("[]");
+        } else {
+            eprintln!("no hosts to ping");
+        }
+        return Ok(());
+    }
+
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+    let retries = explicit_retries.unwrap_or(1);
+    let default_user = default_user();
+    let mut set = tokio::task::JoinSet::new();
+
+    for (index, (alias, remote)) in chosen.into_iter().enumerate() {
+        let sem = sem.clone();
+        let default_user = default_user.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let started = Instant::now();
+            let route = jump_chain_label(&remote);
+            let hostname = remote.hostname.clone();
+            let port = remote.port.unwrap_or(22);
+            let user = remote.user.clone().unwrap_or(default_user);
+
+            let probe_fut = async {
+                let mut trace = diagnostics::Trace::default();
+                let session =
+                    ssh::connect_traced_with_retries(&remote, &mut trace, retries).await?;
+                let (platform, asset) = probe_remote_platform(&session).await;
+                Ok::<_, anyhow::Error>((platform, asset))
+            };
+
+            match tokio::time::timeout(timeout, probe_fut).await {
+                Ok(Ok((platform, asset))) => PingOutcome {
+                    index,
+                    alias,
+                    hostname,
+                    port,
+                    user,
+                    route,
+                    ok: true,
+                    status: "ok",
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    platform: (!platform.is_empty()).then_some(platform),
+                    asset,
+                    error: None,
+                },
+                Ok(Err(err)) => PingOutcome {
+                    index,
+                    alias,
+                    hostname,
+                    port,
+                    user,
+                    route,
+                    ok: false,
+                    status: "fail",
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    platform: None,
+                    asset: None,
+                    error: Some(single_line(&format!("{err:#}"), 120)),
+                },
+                Err(_) => PingOutcome {
+                    index,
+                    alias,
+                    hostname,
+                    port,
+                    user,
+                    route,
+                    ok: false,
+                    status: "timeout",
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    platform: None,
+                    asset: None,
+                    error: Some(format!("timed out after {}s", timeout.as_secs())),
+                },
+            }
+        });
+    }
+
+    let mut outcomes = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(outcome) = res {
+            outcomes.push(outcome);
+        }
+    }
+    outcomes.sort_by_key(|o| o.index);
+
+    let any_failed = outcomes.iter().any(|o| !o.ok);
+
+    if JSON_SUMMARY.load(Ordering::Relaxed) {
+        let rows: Vec<serde_json::Value> = outcomes
+            .iter()
+            .map(|o| {
+                serde_json::json!({
+                    "alias": o.alias,
+                    "hostname": o.hostname,
+                    "port": o.port,
+                    "user": o.user,
+                    "route": o.route,
+                    "ok": o.ok,
+                    "status": o.status,
+                    "latency_ms": o.latency_ms,
+                    "platform": o.platform,
+                    "asset": o.asset,
+                    "error": o.error,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(rows));
+    } else {
+        println!(
+            "{:<22} {:<24} {:<32} {:<8} {:>8}  INFO",
+            "ALIAS", "HOST:PORT", "ROUTE", "STATUS", "LATENCY"
+        );
+        for o in &outcomes {
+            let addr = if o.hostname.contains(':') {
+                format!("[{}]:{}", o.hostname, o.port)
+            } else {
+                format!("{}:{}", o.hostname, o.port)
+            };
+            let info = if o.ok {
+                o.platform
                     .as_deref()
-                    .map(|d| single_line(d, 60))
-                    .unwrap_or_default()
+                    .or(o.asset.as_deref())
+                    .unwrap_or("-")
+                    .to_string()
+            } else {
+                o.error.clone().unwrap_or_else(|| "-".to_string())
+            };
+            println!(
+                "{:<22} {:<24} {:<32} {:<8} {:>6}ms  {}",
+                single_line(&o.alias, 22),
+                single_line(&addr, 24),
+                single_line(&o.route, 32),
+                o.status,
+                o.latency_ms,
+                single_line(&info, 70),
             );
         }
+    }
+
+    if any_failed {
+        std::process::exit(1);
     }
     Ok(())
 }
@@ -7331,13 +7859,20 @@ async fn main() -> Result<()> {
     );
 
     // The JSON summary describes an execution run; `history` (and the internal
-    // worker/attach commands) have no such summary to report. `list` has its
-    // own JSON shape (a host array) and reads the global flag directly.
+    // worker/attach commands) have no such summary to report. `list`, `ping`,
+    // `push`, and `pull` emit their own JSON shapes on stdout directly.
     let json = cli.json
         && !matches!(
             cli.action,
-            Action::List { .. } | Action::History { .. } | Action::Worker | Action::Attach { .. }
+            Action::List { .. }
+                | Action::Ping { .. }
+                | Action::Push { .. }
+                | Action::Pull { .. }
+                | Action::History { .. }
+                | Action::Worker
+                | Action::Attach { .. }
         );
+    let explicit_connect_retries = cli.connect_retries;
     let started = Instant::now();
     let mut trace = diagnostics::Trace::default();
     // Filled in progressively: a failure mid-run still reports what was
@@ -7514,10 +8049,51 @@ async fn main() -> Result<()> {
                     filter,
                     user,
                     port,
+                    route,
                 },
                 _,
             ) => {
-                list_hosts(alias.as_deref(), long, &filter, user.as_deref(), port)?;
+                list_hosts(
+                    alias.as_deref(),
+                    long,
+                    route,
+                    &filter,
+                    user.as_deref(),
+                    port,
+                )?;
+            }
+
+            // ── SFTP file transfer ──
+            (Some(host), Action::Push { local, remote: remote_path }, port) => {
+                let remote = resolve_host(&host, port, &mut trace)?;
+                summary.resolved = resolved_label(&remote);
+                run_push(&remote, &host, &local, &remote_path, &mut trace).await?;
+            }
+            (Some(host), Action::Pull { remote: remote_path, local }, port) => {
+                let remote = resolve_host(&host, port, &mut trace)?;
+                summary.resolved = resolved_label(&remote);
+                run_pull(&remote, &host, &remote_path, &local, &mut trace).await?;
+            }
+
+            // ── Concurrent SSH reachability probe ──
+            (
+                host,
+                Action::Ping {
+                    targets,
+                    timeout,
+                    concurrency,
+                },
+                port,
+            ) => {
+                run_ping(
+                    host.as_deref(),
+                    &targets,
+                    timeout,
+                    concurrency,
+                    explicit_connect_retries,
+                    port,
+                )
+                .await?;
             }
 
             // ── Local run history (no host: it is a local store) ──
@@ -7555,6 +8131,12 @@ async fn main() -> Result<()> {
             }
             (None, Action::Script { .. }, _) => {
                 return Err(anyhow!("script requires a host"));
+            }
+            (None, Action::Push { .. }, _) => {
+                return Err(anyhow!("push requires a host"));
+            }
+            (None, Action::Pull { .. }, _) => {
+                return Err(anyhow!("pull requires a host"));
             }
         }
 

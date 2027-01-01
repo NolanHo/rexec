@@ -9,7 +9,7 @@ use russh::keys::PrivateKey;
 use russh::keys::PrivateKeyWithHashAlg;
 use russh::{ChannelMsg, client::AuthResult};
 use russh_sftp::client::SftpSession;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::RemoteHost;
 use crate::diagnostics;
@@ -404,7 +404,17 @@ pub async fn connect_traced(
     remote: &RemoteHost,
     trace: &mut diagnostics::Trace,
 ) -> Result<SshSession> {
-    let max_attempts = crate::connect_retries().max(1);
+    connect_traced_with_retries(remote, trace, crate::connect_retries()).await
+}
+
+/// [`connect_traced`] with an explicit retry cap (e.g. `rexec ping` uses 1 by
+/// default so unreachable hosts fail fast instead of waiting through retries).
+pub async fn connect_traced_with_retries(
+    remote: &RemoteHost,
+    trace: &mut diagnostics::Trace,
+    max_attempts: usize,
+) -> Result<SshSession> {
+    let max_attempts = max_attempts.max(1);
     for attempt in 1..=max_attempts {
         match connect_traced_once(remote, trace).await {
             Ok(session) => return Ok(session),
@@ -1032,6 +1042,308 @@ async fn upload_binary_sftp(
         data.len()
     ));
     Ok(())
+}
+
+/// Open an SFTP subsystem session on an existing SSH connection.
+async fn open_sftp(session: &client::Handle<ClientHandler>) -> Result<SftpSession> {
+    let channel = session
+        .channel_open_session()
+        .await
+        .context("opening SFTP channel")?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .context("requesting the sftp subsystem (is it enabled in the remote sshd config?)")?;
+    SftpSession::new(channel.into_stream())
+        .await
+        .context("starting SFTP session")
+}
+
+/// Join a remote SFTP home path and relative suffix, preserving separator style.
+fn join_sftp_path(base: &str, child: &str) -> String {
+    let sep = if base.contains('\\') && !base.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let trimmed = base.trim_end_matches(['/', '\\']);
+    let child = child.trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        format!("{sep}{child}")
+    } else if child.is_empty() {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}{sep}{child}")
+    }
+}
+
+/// Expand leading `~` / `~/` / `~\` against the SFTP server's home directory
+/// (`canonicalize(".")`), because SFTP servers treat `~` literally.
+async fn expand_remote_sftp_path(sftp: &SftpSession, remote: &str) -> Result<String> {
+    if remote == "~" {
+        return sftp
+            .canonicalize(".")
+            .await
+            .context("resolving remote home directory over SFTP");
+    }
+    if let Some(rest) = remote
+        .strip_prefix("~/")
+        .or_else(|| remote.strip_prefix("~\\"))
+    {
+        let home = sftp
+            .canonicalize(".")
+            .await
+            .context("resolving remote home directory over SFTP")?;
+        return Ok(join_sftp_path(&home, rest));
+    }
+    Ok(remote.to_string())
+}
+
+/// Final path component of a remote POSIX or Windows path.
+fn remote_file_name(path: &str) -> Option<&str> {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+}
+
+/// Copy a single local file to a remote path over SFTP (no `rsync` required;
+/// works on Linux, macOS, and Windows). Uses atomic `.tmp` + rename swap where
+/// supported, with direct-write fallback, and verifies the remote file size.
+pub async fn sftp_push(
+    session: &client::Handle<ClientHandler>,
+    local: &Path,
+    remote: &str,
+    trace: &mut diagnostics::Trace,
+) -> Result<(String, u64)> {
+    let local_meta =
+        std::fs::metadata(local).with_context(|| format!("stat local file {}", local.display()))?;
+    if !local_meta.is_file() {
+        return Err(anyhow!(
+            "{} is not a regular file (for directories use `run --sync LOCAL:REMOTE`)",
+            local.display()
+        ));
+    }
+    let expected_len = local_meta.len();
+    let local_name = local
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("local path {} has no file name", local.display()))?;
+
+    let sftp = open_sftp(session).await?;
+    let mut dest = expand_remote_sftp_path(&sftp, remote).await?;
+    let ends_with_sep = dest.ends_with('/') || dest.ends_with('\\');
+    let remote_is_dir =
+        ends_with_sep || sftp.metadata(dest.as_str()).await.is_ok_and(|m| m.is_dir());
+    if remote_is_dir {
+        dest = join_sftp_path(&dest, local_name);
+    }
+
+    let pid = std::process::id();
+    let tmp = format!("{dest}.rexec-tmp-{pid}");
+    let old = format!("{dest}.rexec-old-{pid}");
+
+    async fn stream_file_to_sftp(
+        sftp: &SftpSession,
+        local: &Path,
+        remote_target: &str,
+    ) -> Result<u64> {
+        let mut src = tokio::fs::File::open(local)
+            .await
+            .with_context(|| format!("opening local file {}", local.display()))?;
+        let mut dst = sftp
+            .create(remote_target)
+            .await
+            .with_context(|| format!("creating {remote_target} over SFTP"))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = src
+                .read(&mut buf)
+                .await
+                .with_context(|| format!("reading {}", local.display()))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])
+                .await
+                .with_context(|| format!("writing {remote_target} over SFTP"))?;
+            total += n as u64;
+        }
+        dst.flush()
+            .await
+            .with_context(|| format!("flushing {remote_target} over SFTP"))?;
+        dst.shutdown()
+            .await
+            .with_context(|| format!("closing {remote_target} over SFTP"))?;
+        Ok(total)
+    }
+
+    let written = match stream_file_to_sftp(&sftp, local, &tmp).await {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = sftp.remove_file(tmp.as_str()).await;
+            return Err(e);
+        }
+    };
+    if written != expected_len {
+        let _ = sftp.remove_file(tmp.as_str()).await;
+        return Err(anyhow!(
+            "local file {} changed size during upload ({written} vs {expected_len} bytes)",
+            local.display()
+        ));
+    }
+
+    // Swap tmp into place. SFTP v3 `rename` fails when `dest` already exists,
+    // so fall back to moving `dest` aside to `.old` first, then direct write
+    // only if renaming `dest` itself is rejected.
+    if sftp.rename(tmp.as_str(), dest.as_str()).await.is_err() {
+        let _ = sftp.remove_file(old.as_str()).await;
+        if sftp.rename(dest.as_str(), old.as_str()).await.is_ok() {
+            if let Err(err) = sftp.rename(tmp.as_str(), dest.as_str()).await {
+                let _ = sftp.rename(old.as_str(), dest.as_str()).await;
+                let _ = sftp.remove_file(tmp.as_str()).await;
+                return Err(err).with_context(|| format!("swapping {tmp} into {dest} over SFTP"));
+            }
+            let _ = sftp.remove_file(old.as_str()).await;
+        } else {
+            let _ = sftp.remove_file(tmp.as_str()).await;
+            stream_file_to_sftp(&sftp, local, &dest).await?;
+        }
+    }
+
+    if let Some(remote_len) = sftp
+        .metadata(dest.as_str())
+        .await
+        .with_context(|| format!("verifying {dest} after upload"))?
+        .size
+        && remote_len != expected_len
+    {
+        return Err(anyhow!(
+            "upload to {dest} is incomplete: {remote_len} of {expected_len} bytes"
+        ));
+    }
+
+    let _ = sftp.close().await;
+    trace.add(format!(
+        "sftp: pushed {} → {dest} ({expected_len} bytes)",
+        local.display()
+    ));
+    Ok((dest, expected_len))
+}
+
+/// Copy a single remote file to a local path over SFTP (no `rsync` required;
+/// works on Linux, macOS, and Windows). Writes to a local `.tmp` file first and
+/// renames into place after verifying size.
+pub async fn sftp_pull(
+    session: &client::Handle<ClientHandler>,
+    remote: &str,
+    local: &Path,
+    trace: &mut diagnostics::Trace,
+) -> Result<(String, PathBuf, u64)> {
+    let sftp = open_sftp(session).await?;
+    let src_path = expand_remote_sftp_path(&sftp, remote).await?;
+    let remote_meta = sftp
+        .metadata(src_path.as_str())
+        .await
+        .with_context(|| format!("stat remote file {src_path} over SFTP"))?;
+    if remote_meta.is_dir() {
+        return Err(anyhow!(
+            "remote path {src_path} is a directory (`pull` transfers a single file)"
+        ));
+    }
+
+    let local_raw = local.to_string_lossy();
+    let dest_path = if local.is_dir() || local_raw.ends_with('/') || local_raw.ends_with('\\') {
+        let name = remote_file_name(&src_path).ok_or_else(|| {
+            anyhow!("cannot derive local file name from remote path {src_path:?}")
+        })?;
+        local.join(name)
+    } else {
+        local.to_path_buf()
+    };
+
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating local directory {}", parent.display()))?;
+    }
+
+    let mut tmp_name = dest_path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".rexec-tmp-{}", std::process::id()));
+    let tmp_path = dest_path.with_file_name(tmp_name);
+
+    let copy_result: Result<u64> = async {
+        let mut src = sftp
+            .open(src_path.as_str())
+            .await
+            .with_context(|| format!("opening remote file {src_path} over SFTP"))?;
+        let mut dst = tokio::fs::File::create(&tmp_path)
+            .await
+            .with_context(|| format!("creating local temp file {}", tmp_path.display()))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = src
+                .read(&mut buf)
+                .await
+                .with_context(|| format!("reading remote file {src_path} over SFTP"))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])
+                .await
+                .with_context(|| format!("writing {}", tmp_path.display()))?;
+            total += n as u64;
+        }
+        dst.flush()
+            .await
+            .with_context(|| format!("flushing {}", tmp_path.display()))?;
+        dst.sync_data()
+            .await
+            .with_context(|| format!("syncing {}", tmp_path.display()))?;
+        Ok(total)
+    }
+    .await;
+
+    let copied = match copy_result {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    if let Some(expected) = remote_meta.size
+        && copied != expected
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow!(
+            "download of {src_path} is incomplete: {copied} of {expected} bytes"
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        std::fs::rename(&tmp_path, &dest_path).with_context(|| {
+            format!("renaming {} to {}", tmp_path.display(), dest_path.display())
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::remove_file(&dest_path);
+        std::fs::rename(&tmp_path, &dest_path).with_context(|| {
+            format!("renaming {} to {}", tmp_path.display(), dest_path.display())
+        })?;
+    }
+
+    let _ = sftp.close().await;
+    trace.add(format!(
+        "sftp: pulled {src_path} → {} ({copied} bytes)",
+        dest_path.display()
+    ));
+    Ok((src_path, dest_path, copied))
 }
 
 /// What `ensure_remote_binary` learned about the remote — callers need it to

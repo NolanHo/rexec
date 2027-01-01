@@ -42,6 +42,15 @@ pub const CAPTURE_LIMIT: usize = 1024 * 1024;
 /// math rather than magic numbers.
 const SECS_PER_DAY: u64 = 86_400;
 
+/// Default retention for automatic history pruning after a run is recorded.
+/// Configurable via `REXEC_HISTORY_KEEP_DAYS` and `REXEC_HISTORY_MAX_MB`;
+/// setting either to `0` disables automatic pruning.
+const AUTO_PRUNE_DEFAULT_KEEP_DAYS: u64 = 30;
+const AUTO_PRUNE_DEFAULT_MAX_MB: u64 = 200;
+const AUTO_PRUNE_INTERVAL_SECS: u64 = SECS_PER_DAY;
+const AUTO_PRUNE_INDEX_TRIGGER_BYTES: u64 = 16 * 1024 * 1024;
+const LAST_PRUNE_FILE: &str = ".last_prune";
+
 /// Global recording switch. `true` by default: history is on unless the user
 /// opted out (the CLI folds `--no-history` in via [`set_enabled`]).
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -332,7 +341,80 @@ pub fn record(
     if !enabled() {
         return Ok(());
     }
-    record_in(&history_root()?, rec, stdout, stderr)
+    let root = history_root()?;
+    record_in(&root, rec, stdout, stderr)?;
+    if let Some((keep_days, max_bytes)) = parse_auto_prune_policy(
+        std::env::var("REXEC_HISTORY_KEEP_DAYS").ok().as_deref(),
+        std::env::var("REXEC_HISTORY_MAX_MB").ok().as_deref(),
+    ) {
+        let _ = maybe_auto_prune_in(
+            &root,
+            now_secs(),
+            keep_days,
+            max_bytes,
+            AUTO_PRUNE_INDEX_TRIGGER_BYTES,
+        );
+    }
+    Ok(())
+}
+
+/// Resolve automatic history pruning settings from optional env values.
+///
+/// Defaults: 30 days and 200 MiB. Setting either `REXEC_HISTORY_KEEP_DAYS=0`
+/// or `REXEC_HISTORY_MAX_MB=0` disables automatic pruning; unparseable values
+/// fall back to defaults so an env typo never breaks history recording.
+fn parse_auto_prune_policy(
+    keep_days_env: Option<&str>,
+    max_mb_env: Option<&str>,
+) -> Option<(u64, u64)> {
+    let keep_days = match keep_days_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(_) => AUTO_PRUNE_DEFAULT_KEEP_DAYS,
+        },
+        None => AUTO_PRUNE_DEFAULT_KEEP_DAYS,
+    };
+    let max_mb = match max_mb_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(_) => AUTO_PRUNE_DEFAULT_MAX_MB,
+        },
+        None => AUTO_PRUNE_DEFAULT_MAX_MB,
+    };
+    Some((keep_days, max_mb.saturating_mul(1024 * 1024)))
+}
+
+/// Run `prune_in` opportunistically when `index.jsonl` exceeds
+/// `index_trigger_bytes` or at least 24h have elapsed since `.last_prune`.
+/// Returns `Ok(None)` when skipped (fast path: two `stat` calls).
+fn maybe_auto_prune_in(
+    root: &Path,
+    now: u64,
+    keep_days: u64,
+    max_bytes: u64,
+    index_trigger_bytes: u64,
+) -> anyhow::Result<Option<(usize, u64)>> {
+    let idx_bytes = std::fs::metadata(root.join("index.jsonl"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let marker = root.join(LAST_PRUNE_FILE);
+    let last_prune = std::fs::metadata(&marker)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+
+    let due_by_time = last_prune.is_none_or(|t| now.saturating_sub(t) >= AUTO_PRUNE_INTERVAL_SECS);
+    let due_by_size = idx_bytes >= index_trigger_bytes;
+    if !due_by_time && !due_by_size {
+        return Ok(None);
+    }
+
+    let pruned = prune_in(root, keep_days, max_bytes)?;
+    let _ = write_private(&marker, format!("{now}\n").as_bytes());
+    Ok(Some(pruned))
 }
 
 /// [`record`] against an explicit root (used by the unit tests, which must not
@@ -1508,5 +1590,60 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn test_parse_auto_prune_policy() {
+        assert_eq!(
+            parse_auto_prune_policy(None, None),
+            Some((30, 200 * 1024 * 1024))
+        );
+        assert_eq!(
+            parse_auto_prune_policy(Some("7"), Some("50")),
+            Some((7, 50 * 1024 * 1024))
+        );
+        assert_eq!(parse_auto_prune_policy(Some("0"), None), None);
+        assert_eq!(parse_auto_prune_policy(None, Some("0")), None);
+        assert_eq!(
+            parse_auto_prune_policy(Some("bad"), Some("")),
+            Some((30, 200 * 1024 * 1024))
+        );
+    }
+
+    #[test]
+    fn test_maybe_auto_prune_respects_interval_and_index_trigger() {
+        let root = TempRoot::new("auto-prune");
+        let r1 = sample_record("20260922T041533Z-1");
+        let r2 = sample_record("20260922T041534Z-2");
+        let mut cap = RingCapture::new(4096);
+        cap.push(&vec![b'x'; 2048]);
+        record_in(root.path(), &r1, Some(&cap), None).unwrap();
+        record_in(root.path(), &r2, Some(&cap), None).unwrap();
+
+        let now = now_secs();
+        // First call has no `.last_prune` marker -> runs and prunes r1 under tiny cap.
+        let first = maybe_auto_prune_in(root.path(), now, 30, 512, 16 * 1024 * 1024).unwrap();
+        assert!(first.is_some());
+        assert_eq!(first.unwrap().0, 1);
+        assert!(root.path().join(LAST_PRUNE_FILE).exists());
+
+        // Immediately after: marker is fresh and index is tiny -> skipped.
+        let second = maybe_auto_prune_in(root.path(), now, 30, 512, 16 * 1024 * 1024).unwrap();
+        assert!(second.is_none());
+
+        // If index crosses the size trigger -> runs even within the 24h interval.
+        let third = maybe_auto_prune_in(root.path(), now, 30, 512, 1).unwrap();
+        assert!(third.is_some());
+
+        // After 24h elapsed -> runs again.
+        let fourth = maybe_auto_prune_in(
+            root.path(),
+            now + AUTO_PRUNE_INTERVAL_SECS,
+            30,
+            512,
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        assert!(fourth.is_some());
     }
 }

@@ -56,8 +56,17 @@ rexec nolan-win script ./check.ps1 -- --verbose
 # Control initial SSH handshake retries (default 5 for transient Modern Standby banner stalls)
 rexec --connect-retries 12 nolan-win run -- "hostname"
 
-# List hosts from ~/.ssh/config
+# List hosts from ~/.ssh/config (with optional jump/SOCKS5 route column)
 rexec list
+rexec list --route
+
+# Concurrent read-only SSH reachability, latency, and OS probe
+rexec ping
+rexec ping nolan-lab nolan-debian mini-pc
+
+# Single-file SFTP transfer (no rsync needed; Linux/macOS/Windows; ~/ supported)
+rexec <host> push ./local.file ~/remote.file
+rexec <host> pull ~/remote.file ./local.file
 
 # Inspect past runs (local record: command, env, output, exit, trace)
 rexec history list -n 10 --failed
@@ -152,16 +161,20 @@ First run per host (x86_64 glibc): ~33 MiB download, ~33 MiB upload, ~105 MiB un
 
 **Concurrent installs are not locked**: two simultaneous `rexec … script --python` runs against the same host both install, and the guarantee is only last-writer-wins — each install extracts into a random-suffixed temp directory and then replaces the runtime directory, so they do not nest and do not corrupt each other. Replacing the runtime directory while a script is running does not break the already-running interpreter, but that process's later attempts to start a *new* interpreter from the same path may fail.
 
-### `list` — show configured hosts
+### `list`, `ping`, `push` / `pull`
 
 ```bash
-rexec list [alias]
+rexec list [alias] [--route] [--long] [-f PATTERN] [--json]
+rexec ping [TARGETS...] [--timeout 5] [-j 8] [--json]
+rexec <host> push <LOCAL> <REMOTE> [--json]
+rexec <host> pull <REMOTE> <LOCAL> [--json]
 ```
 
-Reads `~/.ssh/config` (Include-expanded) and prints the host inventory. Default table is `ALIAS  HOST:PORT  DESCRIPTION` (the port is part of which machine it is — one gateway address carries a different forwarded port per host); `--long` adds user/identity, and passing an alias prints that host's resolved details.
-
-- Descriptions: a `# rexec: <text>` comment above a `Host` line (works in `Include`d files) or `~/.rexec/hosts.conf` (`alias = description` per line), the sidecar winning.
-- Filters: `-f/--filter PATTERN` (case-insensitive substring over alias/host:port/user/description; `*`/`?` makes it a glob over alias+hostname+host:port), repeatable; `--user NAME`, `--port PORT` exact; `--json` prints an array.
+- **`list`**: Reads `~/.ssh/config` (Include-expanded) and prints `ALIAS  HOST:PORT  DESCRIPTION`; `--route` adds the resolved jump/SOCKS5 path (`direct`, `via socks5 ...`, `via jump → ...`); `--long` adds user/identity; passing an alias shows full resolved details (including `route`); `--json` prints an array including `route`.
+  - Descriptions: `# rexec: <text>` comment above a `Host` line (works in `Include`d files) or `~/.rexec/hosts.conf` (`alias = description` per line), sidecar winning.
+  - Filters: `-f/--filter PATTERN` (case-insensitive substring over alias/host:port/user/description; `*`/`?` glob over alias+hostname+host:port), repeatable; `--user NAME`, `--port PORT` exact.
+- **`ping`**: Concurrently probes configured non-wildcard aliases (or explicit targets/filters) via read-only SSH connect + OS probe (zero remote writes, default 1 connect attempt per host unless `--connect-retries` is passed explicitly). Exits `0` if all succeed, `1` if any fail/timeout.
+- **`push` / `pull`**: Built-in single-file SFTP upload/download with `~/` expansion, directory destination auto-append, atomic `.tmp` rename swap, and size verification — works across Linux, macOS, and Windows without `rsync`.
 
 ### `history` — recorded runs
 
@@ -190,6 +203,7 @@ rexec history path                         # where the tree lives
 ```
 
 - Each stream is capped at **1 MiB**: head + tail kept, middle replaced by `… [N bytes omitted] …`. The record's `stdout_bytes`/`stderr_bytes` are the true totals.
+- **Auto-prune**: runs opportunistically after recording (at most once per 24h, or immediately if `index.jsonl` ≥ 16 MiB), defaulting to 30 days / 200 MiB (`REXEC_HISTORY_KEEP_DAYS`, `REXEC_HISTORY_MAX_MB`; set either to `0` to disable).
 - `--no-history` (one invocation) or `REXEC_HISTORY=0` (environment) disables recording; reading and pruning still work.
 - **Commands and env VALUES are stored verbatim — no redaction, by product decision** (an `-e API_KEY=…` value is in `index.jsonl` in clear text). Owner-only tree: dirs 0700, files 0600. Use `--no-history` for runs whose arguments must not be persisted.
 
