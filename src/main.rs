@@ -4525,7 +4525,10 @@ Host js4\n  HostName 192.168.4.70\n  Port 42200\n  User zengqixin\n";
     #[test]
     fn test_encode_utf16le_base64_matches_powershell() {
         // Matches Python: base64.b64encode("hostname".encode("utf-16-le"))
-        assert_eq!(encode_utf16le_base64("hostname"), "aABvAHMAdABuAGEAbQBlAA==");
+        assert_eq!(
+            encode_utf16le_base64("hostname"),
+            "aABvAHMAdABuAGEAbQBlAA=="
+        );
         // Matches Python: base64.b64encode("你好".encode("utf-16-le"))
         assert_eq!(encode_utf16le_base64("你好"), "YE99WQ==");
         assert_eq!(encode_utf16le_base64(""), "");
@@ -4914,7 +4917,7 @@ async fn exec_direct_channel(
                         lock.write_all(data)?;
                         lock.flush()?;
                     }
-                    Some(ChannelMsg::ExtendedData { ref data, ext }) if ext == 1 => {
+                    Some(ChannelMsg::ExtendedData { ref data, ext: 1 }) => {
                         use std::io::Write;
                         summary.stderr_bytes += data.len() as u64;
                         if let Some(cap) = capture.as_mut() {
@@ -5027,7 +5030,9 @@ async fn run_direct_posix(
     let shell = shell_override.unwrap_or("sh");
     let payload = build_posix_direct_stdin(body, env)?;
     trace.add(format!("mode: direct (posix {shell} stdin, zero-deploy)"));
-    trace.add_detail(format!("direct: launching `{shell}` (command + env over stdin)"));
+    trace.add_detail(format!(
+        "direct: launching `{shell}` (command + env over stdin)"
+    ));
     exec_direct_channel(session, shell, Some(&payload), trace, summary, capture).await
 }
 
@@ -5072,7 +5077,15 @@ async fn run_command(
     if direct_mode_for_platform(is_windows, direct, worker) {
         return if is_windows {
             run_direct_windows(
-                &session, command, env, &[], false, shell, trace, summary, capture,
+                &session,
+                command,
+                env,
+                &[],
+                false,
+                shell,
+                trace,
+                summary,
+                capture,
             )
             .await
         } else {
@@ -5577,10 +5590,10 @@ async fn run_script(
             .await;
         }
 
-        let env = ssh::ensure_remote_binary_for_asset(&mut session, host, remote_asset, trace)
-            .await?;
+        let env =
+            ssh::ensure_remote_binary_for_asset(&mut session, host, remote_asset, trace).await?;
         summary.deployed |= env.deployed;
-        let home = ssh::exec_remote(&mut session, "printf %s \"$HOME\"")
+        let home = ssh::exec_remote(&session, "printf %s \"$HOME\"")
             .await?
             .trim()
             .to_string();
@@ -5589,7 +5602,7 @@ async fn run_script(
             Some(s) => s.to_string(),
             None => format!("{}/.rexec/scripts", home),
         };
-        ssh::exec_remote(&mut session, &format!("mkdir -p {}", shell_quote(&dir)?)).await?;
+        ssh::exec_remote(&session, &format!("mkdir -p {}", shell_quote(&dir)?)).await?;
         let remote_script = format!("{}/{}", dir, basename);
 
         // ── Bundled-CPython decision (`python_runtime::needs_managed_runtime`) ──
@@ -6264,7 +6277,7 @@ fn list_hosts(
         let p = config.query(a);
         let host = p.host_name.clone().unwrap_or_else(|| a.to_string());
         let port = p.port.unwrap_or(22);
-        let user = p.user.clone().unwrap_or_else(|| default_user);
+        let user = p.user.clone().unwrap_or(default_user);
         println!("{:<24} {}@{}:{}", a, user, host, port);
         if let Some(id) = &p.identity_file
             && let Some(first) = id.first()

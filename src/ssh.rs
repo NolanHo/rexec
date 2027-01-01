@@ -1350,10 +1350,13 @@ pub async fn detect_remote_asset(
 /// Uses `cmd /c where.exe` so it works identically under both cmd.exe and
 /// PowerShell default SSH shells without mutating anything.
 pub async fn probe_windows_pwsh(session: &client::Handle<ClientHandler>) -> bool {
-    exec_remote(session, r#"cmd /c "where.exe pwsh >nul 2>nul && echo PWSH_OK""#)
-        .await
-        .unwrap_or_default()
-        .contains("PWSH_OK")
+    exec_remote(
+        session,
+        r#"cmd /c "where.exe pwsh >nul 2>nul && echo PWSH_OK""#,
+    )
+    .await
+    .unwrap_or_default()
+    .contains("PWSH_OK")
 }
 
 /// Download the prebuilt worker for `asset` (e.g. "linux-amd64") from GitHub
