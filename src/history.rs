@@ -800,13 +800,17 @@ fn open_append_private(path: &Path) -> std::io::Result<std::fs::File> {
 /// the first run, and every other file lives in a fresh 0700 run dir, so no
 /// caller needs to re-tighten an existing file.
 fn private_options() -> std::fs::OpenOptions {
-    let mut opts = std::fs::OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
         opts.mode(0o600);
+        opts
     }
-    opts
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+    }
 }
 
 /// True when `path` exists, is non-empty and does not end in a newline — i.e.

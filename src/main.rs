@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)]
+
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
